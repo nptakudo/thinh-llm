@@ -1,0 +1,109 @@
+name: Deploy to Azure Container Apps
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        type: choice
+        options:
+          - dev
+          - prod
+        default: 'dev'
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    
+    env:
+      ENVIRONMENT: ${{ inputs.environment || 'dev' }}
+      ACR_NAME: acrsharedchatbot
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Login to Azure Container Registry
+        run: |
+          az acr login --name ${{ env.ACR_NAME }}
+      
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: |
+            ${{ env.ACR_NAME }}.azurecr.io/chatbot:${{ github.sha }}
+            ${{ env.ACR_NAME }}.azurecr.io/chatbot:latest
+            ${{ env.ACR_NAME }}.azurecr.io/chatbot:${{ env.ENVIRONMENT }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      
+      - name: Deploy to Azure Container Apps
+        run: |
+          az containerapp update \
+            --name aca-${{ env.ENVIRONMENT }}-support-chatbot \
+            --resource-group rg-${{ env.ENVIRONMENT }}-chatbot-core \
+            --image ${{ env.ACR_NAME }}.azurecr.io/chatbot:${{ github.sha }} \
+            --set-env-vars \
+              ENVIRONMENT=${{ env.ENVIRONMENT }} \
+              APPLICATIONINSIGHTS_CONNECTION_STRING=secretref:appinsights-connection-string
+      
+      - name: Get Container App URL
+        id: get-url
+        run: |
+          FQDN=$(az containerapp show \
+            --name aca-${{ env.ENVIRONMENT }}-support-chatbot \
+            --resource-group rg-${{ env.ENVIRONMENT }}-chatbot-core \
+            --query properties.configuration.ingress.fqdn \
+            --output tsv)
+          echo "fqdn=$FQDN" >> $GITHUB_OUTPUT
+          echo "Deployed to: https://$FQDN"
+      
+      - name: Run post-deployment smoke tests
+        run: |
+          export API_BASE_URL=https://${{ steps.get-url.outputs.fqdn }}
+          
+          # Wait for deployment to stabilize
+          sleep 30
+          
+          # Simple health check
+          curl -f $API_BASE_URL/api/v1/health || exit 1
+          echo "✅ Deployment successful and healthy!"
+      
+      - name: Create deployment summary
+        run: |
+          cat >> $GITHUB_STEP_SUMMARY <<EOF
+          # Deployment Summary
+          
+          **Environment:** ${{ env.ENVIRONMENT }}
+          **Image:** ${{ env.ACR_NAME }}.azurecr.io/chatbot:${{ github.sha }}
+          **Container App:** aca-${{ env.ENVIRONMENT }}-support-chatbot
+          **URL:** https://${{ steps.get-url.outputs.fqdn }}
+          **Status:** ✅ Deployed successfully
+          
+          ## Next Steps
+          - Monitor Application Insights for errors
+          - Check Container App logs: \`az containerapp logs show --name aca-${{ env.ENVIRONMENT }}-support-chatbot --resource-group rg-${{ env.ENVIRONMENT }}-chatbot-core\`
+          - Verify metrics in Azure Portal
+          EOF
