@@ -1,0 +1,79 @@
+name: Deploy to Azure
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        type: choice
+        options:
+          - dev
+          - prod
+        default: dev
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to ${{ github.event.inputs.environment || 'dev' }}
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || 'dev' }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      
+      - name: Set environment variables
+        run: |
+          echo "ENV=${{ github.event.inputs.environment || 'dev' }}" >> $GITHUB_ENV
+          echo "IMAGE_TAG=${GITHUB_SHA:0:7}" >> $GITHUB_ENV
+      
+      - name: Login to Azure Container Registry
+        run: |
+          az acr login --name acrsharedchatbot
+      
+      - name: Build and push Docker image
+        run: |
+          docker build -t acrsharedchatbot.azurecr.io/chatbot:${IMAGE_TAG} .
+          docker tag acrsharedchatbot.azurecr.io/chatbot:${IMAGE_TAG} acrsharedchatbot.azurecr.io/chatbot:latest-${ENV}
+          docker push acrsharedchatbot.azurecr.io/chatbot:${IMAGE_TAG}
+          docker push acrsharedchatbot.azurecr.io/chatbot:latest-${ENV}
+      
+      - name: Deploy to Azure Container Apps
+        run: |
+          az containerapp update \
+            --name aca-${ENV}-support-chatbot \
+            --resource-group rg-${ENV}-chatbot-core \
+            --image acrsharedchatbot.azurecr.io/chatbot:${IMAGE_TAG} \
+            --set-env-vars \
+              ENVIRONMENT=${ENV} \
+              APPLICATIONINSIGHTS_CONNECTION_STRING=${{ secrets.APPLICATIONINSIGHTS_CONNECTION_STRING }}
+      
+      - name: Verify deployment
+        run: |
+          echo "Waiting for deployment to stabilize..."
+          sleep 30
+          
+          FQDN=$(az containerapp show \
+            --name aca-${ENV}-support-chatbot \
+            --resource-group rg-${ENV}-chatbot-core \
+            --query properties.configuration.ingress.fqdn -o tsv)
+          
+          echo "Testing health endpoint at https://${FQDN}/health"
+          curl -f "https://${FQDN}/health" || exit 1
+          
+          echo "Deployment successful!"
+          echo "Application URL: https://${FQDN}"
